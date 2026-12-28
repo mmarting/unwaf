@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
@@ -11,16 +10,15 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"golang.org/x/time/rate"
 )
 
-const version = "3.0.0"
+const version = "4.0.0"
 
 func main() {
 	domain := flag.String("domain", "", "The domain to check")
@@ -43,7 +41,7 @@ func main() {
 	// New flags
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	timeoutSec := flag.Int("timeout", 10, "HTTP timeout in seconds")
-	rateLimit := flag.Int("rate-limit", 0, "Max HTTP requests per second (0=unlimited)")
+	rateLimit := flag.Int("rate-limit", 0, "Max requests and connections per second (0=unlimited)")
 	proxyURL := flag.String("proxy", "", "Proxy URL (http:// or socks5://)")
 	scanNeighbors := flag.Bool("scan-neighbors", false, "Scan /24 neighbors of confirmed bypass IPs")
 	jsonOutput := flag.Bool("json", false, "Output results as JSON")
@@ -55,6 +53,18 @@ func main() {
 	flag.StringVar(subdomainFile, "sb", "", "File containing custom subdomains (shorthand)")
 	ipListFile := flag.String("ip-list", "", "File containing custom IPs to check, one per line")
 	flag.StringVar(ipListFile, "I", "", "File containing custom IPs (shorthand)")
+	prove := flag.Bool("prove", false, "Prove each bypass: same test request through the WAF and straight to the origin")
+	flag.Var(&extraHeaders, "H", "Extra header for the site and the candidates, repeatable (\"X-Bug-Bounty: user\")")
+	flag.Var(&extraHeaders, "header", "Extra header, repeatable")
+	flag.Var(exclusions, "exclude", "Names, IPs or ranges to leave alone, comma-separated (dev*.example.com,192.0.2.0/24)")
+	flag.BoolVar(&includeThirdParty, "include-third-party", false, "Also check servers of known third-party services")
+	updateCerts := flag.Bool("update-certs", false, "Download the lists of certificates seen in the big clouds (about 400 MB)")
+	sweep := flag.Bool("sweep", false, "Find and check every name of the domain that is behind a WAF and shows its certificate elsewhere")
+	listOnly := flag.Bool("list-only", false, "List the candidates and stop, without connecting to them")
+
+	reportFile := flag.String("report", "", "Write the proven bypasses to a Markdown file (implies --prove)")
+	stateFile := flag.String("state", "", "Remember what is found in this file and point out what is new since the last run")
+	sweepLimit := flag.Int("sweep-limit", defaultSweepLimit, "With --sweep, how many combinations of name and wildcard server to try (0=none)")
 
 	flag.Parse()
 
@@ -63,7 +73,7 @@ func main() {
 		os.Exit(0)
 	}
 
-	if *help || (*domain == "" && *listFile == "") {
+	if *help || (*domain == "" && *listFile == "" && !*updateCerts) {
 		showUsage()
 		os.Exit(1)
 	}
@@ -74,7 +84,13 @@ func main() {
 
 	// Initialize HTTP client
 	timeout := time.Duration(*timeoutSec) * time.Second
-	appHTTPClient = newHTTPClient(timeout, *proxyURL)
+	var err error
+	if tcpDial, err = newDialer(timeout, *proxyURL); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	appHTTPClient = newHTTPClient(timeout, tcpDial)
+	serviceClient = newServiceClient(timeout, tcpDial)
 
 	// Initialize rate limiter
 	if *rateLimit > 0 {
@@ -83,6 +99,24 @@ func main() {
 
 	// Silent mode for JSON or quiet
 	silent = *quiet || *jsonOutput
+
+	certDir, err := certIndexDir()
+	if err != nil {
+		logWarn("No cache folder, so the certificate lists cannot be used: %v", err)
+	}
+	if *updateCerts {
+		if err == nil {
+			logInfo("Downloading the certificate lists to %s...", certDir)
+			err = updateCertIndex(ctx, certDir)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error updating the certificate lists: %v\n", err)
+			os.Exit(1)
+		}
+		if *domain == "" && *listFile == "" {
+			return
+		}
+	}
 
 	// Collect domains
 	var domains []string
@@ -162,45 +196,117 @@ func main() {
 		portTimeout:   portTimeout,
 		subdomainFile: *subdomainFile,
 		customIPs:     customIPs,
+		timeout:       timeout,
+		prove:         *prove || *reportFile != "",
+		sweepLimit:    *sweepLimit,
+		listOnly:      *listOnly,
+		certDir:       certDir,
 	}
 
-	if *jsonOutput && len(domains) > 1 {
-		// Batch JSON: array of results
-		var allOutputs []JSONOutput
-		for _, d := range domains {
-			if ctx.Err() != nil {
-				break
-			}
-			result := processDomain(ctx, d, opts)
-			if result != nil {
-				allOutputs = append(allOutputs, *result)
+	if *listOnly && (*reportFile != "" || *stateFile != "") {
+		fmt.Fprintln(os.Stderr, "Error: --list-only checks nothing, so it cannot be used with --report or --state.")
+		os.Exit(1)
+	}
+	if *stateFile != "" {
+		if opts.state, err = loadState(*stateFile); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	if !silent && *sweep {
+		target := strings.Join(domains, ", ")
+		if len(domains) > 3 {
+			target = count(len(domains), "domain")
+		}
+		showBanner(target)
+	}
+	if *sweep {
+		if *source != "" {
+			fmt.Fprintln(os.Stderr, "Error: --sweep checks several sites, so it cannot use the page given with -s.")
+			os.Exit(1)
+		}
+		if domains, opts.hosts, err = sweepAll(ctx, domains, opts); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	check := processDomain
+	if *sweep && *listOnly {
+		if !*jsonOutput && !*quiet && *outputFile == "" {
+			return // the sweep has printed the list already
+		}
+		check = listSwept
+	}
+	results := map[string]*JSONOutput{}
+	var outputs []*JSONOutput
+	failed := false
+	for _, d := range domains {
+		if ctx.Err() != nil {
+			failed = true
+			break
+		}
+		if !silent && !*sweep {
+			showBanner(d)
+		}
+		if *sweep && !silent {
+			fmt.Println()
+			boldCyan.Printf("  ═══ %s ═══\n", d)
+		}
+		result := check(ctx, d, opts)
+		if result == nil {
+			failed = true
+			continue
+		}
+		results[d] = result
+		if *outputFile != "" && !*jsonOutput {
+			if err := writeTextOutput(result, *outputFile, len(outputs) > 0); err != nil {
+				fmt.Fprintf(os.Stderr, "Error writing %s: %v\n", *outputFile, err)
 			}
 		}
-		data, _ := json.MarshalIndent(allOutputs, "", "  ")
-		if *outputFile != "" {
-			os.WriteFile(*outputFile, data, 0644)
-		} else {
-			fmt.Println(string(data))
+		outputs = append(outputs, result)
+	}
+
+	if *jsonOutput {
+		var err error
+		if len(domains) > 1 || *sweep {
+			err = writeJSONOutput(append([]*JSONOutput{}, outputs...), *outputFile)
+		} else if len(outputs) == 1 {
+			err = writeJSONOutput(outputs[0], *outputFile)
 		}
-	} else if *jsonOutput {
-		result := processDomain(ctx, domains[0], opts)
-		if result != nil {
-			writeJSONOutput(result, *outputFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error writing the results: %v\n", err)
+			failed = true
 		}
-	} else {
-		for _, d := range domains {
-			if ctx.Err() != nil {
-				break
-			}
-			if !silent {
-				fmt.Print(logo)
-				dimWhite.Printf("  v%s — Passive WAF bypass tool by Martín Martín\n", version)
-				dimWhite.Printf("  Target: %s\n", d)
-			}
-			result := processDomain(ctx, d, opts)
-			if !*jsonOutput && *outputFile != "" && result != nil && len(result.Bypasses) > 0 {
-				writeTextOutput(result.Bypasses, *outputFile)
-			}
+	} else if *sweep && !silent {
+		printSweepSummary(domains, results)
+	}
+
+	if *reportFile != "" {
+		n, err := writeReport(*reportFile, outputs)
+		switch {
+		case err != nil:
+			fmt.Fprintf(os.Stderr, "Error writing the report: %v\n", err)
+			failed = true
+		case n == 0:
+			logInfo("No report: nothing was proven.")
+		default:
+			logFound("Report of %s in %s. Review it before sending it.", count(n, "site"), *reportFile)
+		}
+	}
+
+	if opts.state != nil {
+		opts.state.printSummary()
+		if err := opts.state.save(); err != nil {
+			fmt.Fprintf(os.Stderr, "Error saving %s: %v\n", *stateFile, err)
+			failed = true
+		}
+		// A scheduled task has to tell "nothing new" from "could not look".
+		switch {
+		case opts.state.added > 0:
+			os.Exit(exitNew)
+		case failed:
+			os.Exit(1)
 		}
 	}
 }
@@ -217,6 +323,14 @@ type processOptions struct {
 	portTimeout   time.Duration
 	subdomainFile string
 	customIPs     []string
+	timeout       time.Duration
+	prove         bool
+	listOnly      bool
+	certDir       string
+	// hosts is set by a sweep: the names to check and their servers.
+	hosts      map[string][]certHit
+	sweepLimit int
+	state      *state // nil without --state
 }
 
 type discoveryStep struct {
@@ -241,18 +355,12 @@ func processDomain(ctx context.Context, domain string, opts *processOptions) *JS
 		Sources:   make(map[string]int),
 	}
 
-	// ── Dynamic Cloudflare CIDRs ──
-	beforeCF := wafCIDRCount()
-	fetchCloudflareRanges(ctx, appHTTPClient)
-	afterCF := wafCIDRCount()
-	if diff := afterCF - beforeCF; diff > 0 {
-		logVerbose(opts.verbose, "Added %d dynamic Cloudflare CIDRs", diff)
-	}
+	updateEdgeRanges(ctx, serviceClient, opts.verbose)
 
 	// ── WAF Detection ──
 	sectionHeader("WAF Detection")
 
-	currentIPs, dnsErr := net.LookupHost(domain)
+	currentIPs, dnsErr := resolveHost(domain)
 	if dnsErr != nil {
 		logError("Could not resolve domain %s: %v", domain, dnsErr)
 		return nil
@@ -275,7 +383,7 @@ func processDomain(ctx context.Context, domain string, opts *processOptions) *JS
 
 	wafName := detectWAF(ctx, domain, appHTTPClient)
 
-	if wafName != "Unknown" {
+	if wafName != "" {
 		logFound("Detected WAF: %s", wafName)
 		behindWAF = true
 	} else if behindWAF {
@@ -290,7 +398,7 @@ func processDomain(ctx context.Context, domain string, opts *processOptions) *JS
 	if !behindWAF {
 		logWarn("Domain does NOT appear to be behind a WAF/CDN.")
 		logWarn("Current IPs (%s) are not in known WAF/CDN ranges.", strings.Join(currentIPs, ", "))
-		logWarn("The domain may be directly accessible — no bypass needed.")
+		logWarn("The domain may be directly accessible: no bypass needed.")
 		logInfo("Continuing anyway in case of an unrecognized WAF...")
 	}
 
@@ -313,37 +421,51 @@ func processDomain(ctx context.Context, domain string, opts *processOptions) *JS
 
 	// ── Fetch original HTML + headers ──
 	sectionHeader("Reference HTML")
-	var originalHTML string
-	var originalStatusCode int
-	var originalHeaders http.Header
+	ref := &reference{Domain: domain, WAF: wafName}
+	base := "https://" + domain
 	if opts.source != "" {
-		content, err := os.ReadFile(opts.source)
+		f, err := os.Open(opts.source)
 		if err != nil {
 			logError("Error reading source HTML file: %v", err)
 			return nil
 		}
-		originalHTML = string(content)
+		ref.Page = parsePage(f, http.StatusOK, http.Header{})
+		f.Close()
 		logFound("Loaded reference HTML from file: %s", opts.source)
 	} else {
-		var fetchErr error
-		originalHTML, originalStatusCode, originalHeaders, fetchErr = fetchHTMLWithHeaders(ctx, "https://"+domain, "")
-		if fetchErr != nil {
-			originalHTML, originalStatusCode, originalHeaders, fetchErr = fetchHTMLWithHeaders(ctx, "http://"+domain, "")
-			if fetchErr != nil {
-				logError("Error fetching original HTML. The WAF might be blocking.")
-				logInfo("Try providing the HTML manually using --source / -s.")
-				return nil
+		p, err := fetchPage(ctx, appHTTPClient, base, 1)
+		if err != nil {
+			base = "http://" + domain
+			p, err = fetchPage(ctx, appHTTPClient, base, 1)
+		}
+		switch {
+		case err != nil:
+			logWarn("Could not fetch the page: %v", err)
+		case !p.isAnswer():
+			logWarn("The site answered HTTP %d: this is not the page we want to compare with.", p.Status)
+		default:
+			ref.Page = p
+			logFound("Fetched reference page from %s (status %d, %d words, %d resources)", domain, p.Status, p.words, len(p.Assets))
+			if p.isBare() {
+				logInfo("Many servers answer like this, so only the ones with a certificate for the site will count.")
 			}
 		}
-		logFound("Fetched reference HTML from %s (%d chars, status %d)", domain, len(originalHTML), originalStatusCode)
-		if originalStatusCode >= 400 {
-			logWarn("Reference response returned HTTP %d — the WAF may be blocking our request.", originalStatusCode)
-			logWarn("Results may be unreliable (comparing against an error page).")
-			logInfo("Consider providing the real HTML manually using --source / -s.")
+		if ref.Page == nil {
+			if p, err := archivedPage(ctx, domain); err != nil {
+				logWarn("No archived copy either: %v", err)
+			} else {
+				ref.Page = p
+				logFound("Comparing with the last copy in the Wayback Machine (%d words, %d resources)", p.words, len(p.Assets))
+			}
+		}
+		if ref.Page == nil {
+			logWarn("Only certificates can point to the origin now, so results will have low confidence.")
+			logInfo("Save the page from your browser and pass it with --source / -s.")
 		}
 	}
 
 	// ── IP Discovery ──
+	exclusions.resolve()
 	sectionHeader("IP Discovery")
 	var allIPs []string
 	ipSources := make(map[string]string)
@@ -364,6 +486,10 @@ func processDomain(ctx context.Context, domain string, opts *processOptions) *JS
 	if len(opts.customIPs) > 0 {
 		addIPs("Custom IP List", opts.customIPs)
 	}
+
+	certFiles, certDate := certIndexFiles(opts.certDir)
+	knownHits, fromSweep := opts.hosts[domain]
+	var certPorts map[string]int
 
 	// Build dynamic discovery steps
 	steps := []discoveryStep{
@@ -391,6 +517,15 @@ func processDomain(ctx context.Context, domain string, opts *processOptions) *JS
 		{name: "Wayback", label: "Wayback Machine Archives", enabled: true, run: func() ([]string, error) {
 			return fetchIPsFromWayback(ctx, mainDomain, opts.verbose)
 		}},
+		{name: certIndexSource, label: "Certificates Seen in the Big Clouds", enabled: len(certFiles) > 0, run: func() (ips []string, err error) {
+			hits := knownHits
+			if !fromSweep {
+				warnOldIndex(certDate)
+				hits, err = searchCertIndex(ctx, certFiles, domain)
+			}
+			ips, certPorts = certCandidates(hits, domain)
+			return ips, err
+		}},
 		{name: "ViewDNS", label: "ViewDNS IP History", enabled: config.ViewDNS != "", run: func() ([]string, error) {
 			return fetchIPsFromViewDNS(ctx, mainDomain, config.ViewDNS)
 		}},
@@ -406,6 +541,11 @@ func processDomain(ctx context.Context, domain string, opts *processOptions) *JS
 		{name: "DNSDB", label: "DNSDB Historical DNS", enabled: config.DNSDBAPIKey != "", run: func() ([]string, error) {
 			return fetchIPsFromDNSDB(ctx, mainDomain, config.DNSDBAPIKey)
 		}},
+	}
+
+	// The sweep already knows where to look.
+	if fromSweep {
+		steps = slices.DeleteFunc(steps, func(s discoveryStep) bool { return s.name != certIndexSource })
 	}
 
 	totalSteps := 0
@@ -431,367 +571,141 @@ func processDomain(ctx context.Context, domain string, opts *processOptions) *JS
 			if err != nil {
 				logWarn("%s error: %v", step.name, err)
 			} else {
-				logInfo("Found %d IP(s) from %s.", len(ips), step.name)
+				logInfo("Found %s from %s.", count(len(ips), "IP"), step.name)
 				addIPs(step.name, ips)
 			}
 		} else if !silent {
 			// Show skipped API steps
 			switch step.name {
+			case certIndexSource:
+				fmt.Println()
+				boldWhite.Printf("  [skip] %s\n", step.label)
+				dimWhite.Println("    Skipped: no lists on disk. Run unwaf --update-certs once (about 400 MB).")
 			case "ViewDNS":
 				fmt.Println()
 				boldWhite.Printf("  [skip] %s\n", step.label)
-				dimWhite.Println("    Skipped — no API key. Add viewdns=<key> to config.")
+				dimWhite.Println("    Skipped: no API key. Add viewdns=<key> to config.")
 			case "SecurityTrails":
 				fmt.Println()
 				boldWhite.Printf("  [skip] %s\n", step.label)
-				dimWhite.Println("    Skipped — no API key. Add securitytrails=<key> to config.")
+				dimWhite.Println("    Skipped: no API key. Add securitytrails=<key> to config.")
 			case "Censys":
 				fmt.Println()
 				boldWhite.Printf("  [skip] %s\n", step.label)
-				dimWhite.Println("    Skipped — no API key. Add censys_token + censys_org_id to config.")
+				dimWhite.Println("    Skipped: no API key. Add censys_token + censys_org_id to config.")
 				dimWhite.Println("    Note: Censys API requires a paid license with an Organization ID.")
 			case "Shodan":
 				fmt.Println()
 				boldWhite.Printf("  [skip] %s\n", step.label)
-				dimWhite.Println("    Skipped — no API key. Add shodan_api_key=<key> to config.")
+				dimWhite.Println("    Skipped: no API key. Add shodan_api_key=<key> to config.")
 			case "DNSDB":
 				fmt.Println()
 				boldWhite.Printf("  [skip] %s\n", step.label)
-				dimWhite.Println("    Skipped — no API key. Add dnsdb_api_key=<key> to config.")
+				dimWhite.Println("    Skipped: no API key. Add dnsdb_api_key=<key> to config.")
 			}
 		}
+	}
+
+	known := map[string]Candidate{}
+	for _, c := range opts.state.candidates(domain) {
+		known[c.IP] = c
+	}
+	if len(known) > 0 {
+		addIPs(earlierRun, mapKeys(known))
 	}
 
 	// Filter and deduplicate
 	uniqueIPs := unique(allIPs)
 
-	var candidateIPs []string
+	var candidates []Candidate
+	checked := map[string]bool{}
 	for _, ip := range uniqueIPs {
-		if !isWAFIP(ip) && !isPrivateIP(ip) && !currentIPSet[ip] {
-			candidateIPs = append(candidateIPs, ip)
+		if !isWAFIP(ip) && !isPrivateIP(ip) && !currentIPSet[ip] && !exclusions.ip(ip) {
+			c := Candidate{IP: ip, Source: ipSources[ip], Name: nameOf(ip)}
+			if c.Source == certIndexSource {
+				c.CertPort = certPorts[ip]
+			} else if c.Source == earlierRun {
+				c.CertPort = known[ip].CertPort
+			}
+			candidates = append(candidates, c)
+			checked[ip] = true
 		}
 	}
 
 	sectionHeader("Summary")
+	if n := dnsLost.Swap(0); n > 0 {
+		logWarn("%d DNS lookups got no answer, so some candidates may be missing. Try another resolver.", n)
+	}
 	logInfo("Total IPs collected: %d", len(allIPs))
 	logInfo("Unique IPs: %d", len(uniqueIPs))
-	logInfo("After filtering WAF/CDN + current domain IPs: %d candidate(s)", len(candidateIPs))
-	jsonOut.CandidateIPs = len(candidateIPs)
+	logInfo("After filtering WAF/CDN + current domain IPs: %s", count(len(candidates), "candidate"))
+	jsonOut.CandidateIPs = len(candidates)
+	jsonOut.Bypasses = []BypassResult{}
 
-	if len(candidateIPs) == 0 {
-		if !silent {
-			fmt.Println()
-			boldRed.Println("  ✗ No candidate IPs found. WAF bypass not possible with passive methods.")
-			fmt.Println()
-		}
+	if opts.listOnly {
+		jsonOut.Candidates = candidates
+		printCandidates(candidates, opts.jsonMode)
+		return jsonOut
+	}
+	if len(candidates) == 0 {
+		logError("No candidate IPs found. The origin does not show up in the sources used.")
 		return jsonOut
 	}
 
 	// ── Port Scanning ──
 	sectionHeader("Web Server Detection")
-	logInfo("Scanning %d candidate IPs on ports %v...", len(candidateIPs), webPorts)
-
-	var webServers []webServerResult
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, opts.workers)
-
-	bar := newProgressBar(len(candidateIPs), "Scanning")
-
-	for _, ip := range candidateIPs {
-		wg.Add(1)
-		go func(ip string) {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			checkWebServer(ctx, ip, opts.portTimeout, &wg, &mu, &webServers, bar, len(candidateIPs))
-		}(ip)
+	if kept := dropReassigned(ctx, candidates, domain, opts); len(kept) < len(candidates) {
+		logInfo("Leaving %s alone: no certificate for %s any more.", count(len(candidates)-len(kept), "server"), domain)
+		candidates = kept
 	}
-	wg.Wait()
-	bar.Finish()
-
-	if !silent {
-		fmt.Printf("  Scanning complete: %d/%d IPs have a web server.\n", len(webServers), len(candidateIPs))
-	}
-
+	logInfo("Checking %s on ports %v...", count(len(candidates), "candidate IP"), webPorts)
+	webServers := findWebServers(ctx, candidates, opts, "Scanning")
+	logInfo("%d/%d IPs have a web server.", len(webServers), len(candidates))
 	jsonOut.WebServers = len(webServers)
 
-	if len(webServers) == 0 {
-		if !silent {
-			fmt.Println()
-			boldRed.Println("  ✗ No web servers found on candidate IPs. WAF bypass not found.")
-			fmt.Println()
-		}
-		return jsonOut
+	// ── Verification ──
+	var results []BypassResult
+	if len(webServers) > 0 {
+		sectionHeader("Origin Server Verification")
+		logInfo("Asking %s for %s (threshold: %.0f%%)...", count(len(webServers), "web server"), domain, opts.threshold)
+		results = verifyAll(ctx, ref, webServers, opts, "Verifying")
 	}
 
-	// ── HTML Comparison + Verification ──
-	sectionHeader("Origin Server Verification")
-	logInfo("Comparing HTML responses from %d web servers (threshold: %.0f%%)...", len(webServers), opts.threshold)
-	logInfo("Testing both direct IP access and Host-header injection.")
-
-	var bypassResults []BypassResult
-
-	verifyBar := newProgressBar(len(webServers), "Verifying")
-
-	for _, ws := range webServers {
-		if ctx.Err() != nil {
-			break
-		}
-		for _, port := range ws.Ports {
-			var scheme string
-			if isTLSPort(port) {
-				scheme = "https"
-			} else {
-				scheme = "http"
-			}
-
-			urlStr := fmt.Sprintf("%s://%s:%d", scheme, ws.IP, port)
-
-			// Method 1: Direct IP access
-			fetchedHTML, statusCode, candHeaders, fetchErr := fetchHTMLWithHeaders(ctx, urlStr, "")
-			if fetchErr == nil && statusCode < 500 && !responseHasWAFHeaders(candHeaders) {
-				htmlSim := compareHTML(originalHTML, fetchedHTML)
-
-				var certMatch float64
-				if isTLSPort(port) {
-					certMatch = compareTLSCerts(ctx, domain, ws.IP, port)
-				}
-
-				headerMatch := compareResponseHeaders(originalHeaders, candHeaders)
-				// Suppress header match for error responses — generic error pages
-				// return common headers that don't indicate origin identity
-				if statusCode >= 400 {
-					headerMatch = 0
-				}
-				overallScore := calculateOverallScore(htmlSim, certMatch, headerMatch, originalStatusCode, statusCode) * 100
-
-				if overallScore > opts.threshold {
-					src := ipSources[ws.IP]
-					if src == "" {
-						src = "unknown"
-					}
-					bypassResults = append(bypassResults, BypassResult{
-						IP:           ws.IP,
-						Port:         port,
-						Similarity:   htmlSim * 100,
-						Method:       "direct",
-						StatusCode:   statusCode,
-						CertMatch:    certMatch * 100,
-						HeaderMatch:  headerMatch * 100,
-						OverallScore: overallScore,
-						Source:       src,
-					})
-				}
-			}
-
-			// Method 2: Host header injection
-			fetchedHTML2, statusCode2, candHeaders2, fetchErr2 := fetchHTMLWithHeaders(ctx, urlStr, domain)
-			if fetchErr2 == nil && statusCode2 < 500 && !responseHasWAFHeaders(candHeaders2) {
-				htmlSim2 := compareHTML(originalHTML, fetchedHTML2)
-
-				var certMatch2 float64
-				if isTLSPort(port) {
-					certMatch2 = compareTLSCerts(ctx, domain, ws.IP, port)
-				}
-
-				headerMatch2 := compareResponseHeaders(originalHeaders, candHeaders2)
-				// Suppress header match for error responses — generic error pages
-				// return common headers that don't indicate origin identity
-				if statusCode2 >= 400 {
-					headerMatch2 = 0
-				}
-				overallScore2 := calculateOverallScore(htmlSim2, certMatch2, headerMatch2, originalStatusCode, statusCode2) * 100
-
-				if overallScore2 > opts.threshold {
-					src := ipSources[ws.IP]
-					if src == "" {
-						src = "unknown"
-					}
-					bypassResults = append(bypassResults, BypassResult{
-						IP:           ws.IP,
-						Port:         port,
-						Similarity:   htmlSim2 * 100,
-						Method:       "host-header",
-						StatusCode:   statusCode2,
-						CertMatch:    certMatch2 * 100,
-						HeaderMatch:  headerMatch2 * 100,
-						OverallScore: overallScore2,
-						Source:       src,
-					})
-				}
-			}
-		}
-		verifyBar.Increment()
-	}
-	verifyBar.Finish()
-
-	// ── Neighbor Scanning ──
-	if opts.scanNeighbors && len(bypassResults) > 0 {
+	if opts.scanNeighbors && len(results) > 0 {
 		sectionHeader("Neighbor Scanning (/24)")
-		confirmedIPs := make([]string, 0)
-		seen := make(map[string]bool)
-		for _, r := range bypassResults {
-			if !seen[r.IP] {
-				confirmedIPs = append(confirmedIPs, r.IP)
-				seen[r.IP] = true
-			}
+		var confirmed []string
+		for _, r := range results {
+			confirmed = append(confirmed, r.IP)
 		}
-
-		neighborIPs := expandToNeighborhood(confirmedIPs)
-		logInfo("Scanning %d neighbor IPs from /24 subnets...", len(neighborIPs))
-
-		if len(neighborIPs) > 0 {
-			var neighborWebServers []webServerResult
-			var nmu sync.Mutex
-			var nwg sync.WaitGroup
-			nsem := make(chan struct{}, opts.workers)
-
-			nbar := newProgressBar(len(neighborIPs), "Neighbor scan")
-
-			for _, ip := range neighborIPs {
-				if ctx.Err() != nil {
-					break
-				}
-				nwg.Add(1)
-				go func(ip string) {
-					nsem <- struct{}{}
-					defer func() { <-nsem }()
-					checkWebServer(ctx, ip, opts.portTimeout, &nwg, &nmu, &neighborWebServers, nbar, len(neighborIPs))
-				}(ip)
-			}
-			nwg.Wait()
-			nbar.Finish()
-
-			logInfo("Found %d web servers in neighbor IPs.", len(neighborWebServers))
-
-			for _, ws := range neighborWebServers {
-				if ctx.Err() != nil {
-					break
-				}
-				for _, port := range ws.Ports {
-					var scheme string
-					if isTLSPort(port) {
-						scheme = "https"
-					} else {
-						scheme = "http"
-					}
-					urlStr := fmt.Sprintf("%s://%s:%d", scheme, ws.IP, port)
-
-					fetchedHTML, statusCode, candHeaders, fetchErr := fetchHTMLWithHeaders(ctx, urlStr, domain)
-					if fetchErr == nil && statusCode < 500 && !responseHasWAFHeaders(candHeaders) {
-						htmlSim := compareHTML(originalHTML, fetchedHTML)
-
-						var certMatch float64
-						if isTLSPort(port) {
-							certMatch = compareTLSCerts(ctx, domain, ws.IP, port)
-						}
-
-						headerMatch := compareResponseHeaders(originalHeaders, candHeaders)
-						if statusCode >= 400 {
-							headerMatch = 0
-						}
-						overallScore := calculateOverallScore(htmlSim, certMatch, headerMatch, originalStatusCode, statusCode) * 100
-
-						if overallScore > opts.threshold {
-							bypassResults = append(bypassResults, BypassResult{
-								IP:           ws.IP,
-								Port:         port,
-								Similarity:   htmlSim * 100,
-								Method:       "host-header (neighbor)",
-								StatusCode:   statusCode,
-								CertMatch:    certMatch * 100,
-								HeaderMatch:  headerMatch * 100,
-								OverallScore: overallScore,
-								Source:       "Neighbor /24",
-							})
-						}
-					}
-				}
-			}
+		var neighbors []Candidate
+		for _, ip := range expandToNeighborhood(unique(confirmed)) {
+			neighbors = append(neighbors, Candidate{IP: ip, Source: "Neighbor /24"})
 		}
+		logInfo("Scanning %d neighbor IPs from /24 subnets...", len(neighbors))
+		servers := findWebServers(ctx, neighbors, opts, "Neighbor scan")
+		logInfo("Found %s in neighbor IPs.", count(len(servers), "web server"))
+		results = append(results, verifyAll(ctx, ref, servers, opts, "Verifying neighbors")...)
 	}
 
-	// ── Results ──
-	sectionHeader("Results")
+	results = bestResults(results)
 
-	if len(bypassResults) > 0 {
-		// Sort by OverallScore descending
-		sort.Slice(bypassResults, func(i, j int) bool {
-			return bypassResults[i].OverallScore > bypassResults[j].OverallScore
-		})
-
-		// Deduplicate by IP+Port, keeping highest score
-		seen := make(map[string]bool)
-		var dedupResults []BypassResult
-		for _, r := range bypassResults {
-			key := fmt.Sprintf("%s:%d", r.IP, r.Port)
-			if !seen[key] {
-				seen[key] = true
-				dedupResults = append(dedupResults, r)
-			}
-		}
-
-		// ASN lookup for final results
-		if len(dedupResults) > 0 {
-			lookupASNBatch(ctx, dedupResults, appHTTPClient)
-		}
-
-		jsonOut.Bypasses = dedupResults
-
-		if !opts.jsonMode {
-			if silent {
-				// Silent mode: one IP per line
-				printedIPs := make(map[string]bool)
-				for _, r := range dedupResults {
-					if !printedIPs[r.IP] {
-						fmt.Println(r.IP)
-						printedIPs[r.IP] = true
-					}
-				}
-			} else {
-				for _, r := range dedupResults {
-					var scheme string
-					if isTLSPort(r.Port) {
-						scheme = "https"
-					} else {
-						scheme = "http"
-					}
-
-					fmt.Println()
-					boldGreen.Printf("  ✓ POSSIBLE WAF BYPASS FOUND\n")
-					logInfo("IP:           %s", r.IP)
-					logInfo("Port:         %d", r.Port)
-					logInfo("Method:       %s", r.Method)
-					logInfo("Overall:      %.1f%%", r.OverallScore)
-					logInfo("  HTML sim:   %.1f%%", r.Similarity)
-					logInfo("  Cert match: %.1f%%", r.CertMatch)
-					logInfo("  Header:     %.1f%%", r.HeaderMatch)
-					logInfo("Status:       %d", r.StatusCode)
-					logInfo("Source:       %s", r.Source)
-					if r.ASN != "" {
-						logInfo("ASN:          %s %s", r.ASN, r.ASNOrg)
-					}
-					logInfo("Verify:       curl -sk -H \"Host: %s\" %s://%s:%d/", domain, scheme, r.IP, r.Port)
-				}
-			}
-		}
-	} else {
-		jsonOut.Bypasses = []BypassResult{}
-		if !opts.jsonMode && !silent {
-			boldRed.Println("  ✗ WAF bypass not found with passive techniques.")
-			fmt.Println()
-			logInfo("Suggestions:")
-			logInfo("  • Try lowering the threshold with -t 40")
-			logInfo("  • Provide the HTML manually with -s if the WAF blocks fetching")
-			logInfo("  • Add API keys for ViewDNS, SecurityTrails, Censys, Shodan, DNSDB")
-			logInfo("  • Search Shodan manually with the favicon hashes above")
-			logInfo("  • Try --scan-neighbors to scan /24 neighborhoods")
-			logInfo("  • Look for SSRF vulnerabilities to induce outbound connections")
-		}
-	}
-	if !silent {
-		fmt.Println()
+	// ── Proof ──
+	if opts.prove && len(results) > 0 {
+		sectionHeader("Proof")
+		jsonOut.ProofNote = proveAll(ctx, ref, base, results, opts)
+		results = bestResults(results)
 	}
 
+	if len(results) > 0 {
+		lookupASNBatch(ctx, results, serviceClient)
+	}
+	if opts.state != nil {
+		jsonOut.Gone = opts.state.compare(domain, results, checked, ref.Page != nil && ctx.Err() == nil)
+	}
+	jsonOut.Bypasses = results
+	jsonOut.base = base
+	if !opts.jsonMode {
+		printResults(domain, results, jsonOut.Gone, opts.state != nil, ctx.Err() != nil)
+	}
 	return jsonOut
 }

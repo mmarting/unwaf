@@ -3,7 +3,10 @@ package main
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // Subdomains commonly pointing to origin (not behind WAF)
@@ -25,10 +28,15 @@ var originSubdomains = []string{
 // Ports to check for web servers
 var webPorts = []int{80, 443, 8080, 8443, 8000, 8008, 8888, 9443}
 
+// extractMainDomain returns the registered domain: example.co.uk for
+// www.example.co.uk. Looking for subdomains one level higher would search, and
+// then connect to, servers of unrelated companies.
 func extractMainDomain(domain string) string {
-	parts := strings.Split(domain, ".")
-	if len(parts) > 2 {
-		return strings.Join(parts[len(parts)-2:], ".")
+	if net.ParseIP(domain) != nil {
+		return domain
+	}
+	if main, err := publicsuffix.EffectiveTLDPlusOne(strings.ToLower(domain)); err == nil {
+		return main
 	}
 	return domain
 }
@@ -48,22 +56,16 @@ func sanitizeDomain(input string) string {
 	return d
 }
 
+var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
+
+// isPrivateIP tells whether an address cannot be a server on the internet.
 func isPrivateIP(ip string) bool {
-	parsedIP := net.ParseIP(ip)
-	if parsedIP == nil {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
 		return false
 	}
-	privateRanges := []string{
-		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-		"127.0.0.0/8", "169.254.0.0/16",
-	}
-	for _, cidr := range privateRanges {
-		_, network, _ := net.ParseCIDR(cidr)
-		if network.Contains(parsedIP) {
-			return true
-		}
-	}
-	return false
+	a = a.Unmap()
+	return !a.IsGlobalUnicast() || a.IsPrivate() || sharedAddressSpace.Contains(a)
 }
 
 func expandIPRange(cidr string) ([]string, error) {

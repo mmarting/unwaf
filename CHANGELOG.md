@@ -1,86 +1,76 @@
 # Changelog
 
+## v4.0.0
+
+### New
+
+- `--prove` sends the same harmless request through the WAF and straight to the server, and shows both answers. If the site refuses unknown parameters, it uses a header.
+- `--sweep` starts from a domain and finds the subdomains that go through a WAF while another server has a certificate for them. It checks each one, including the servers that only show a wildcard certificate.
+- `--report` writes the proven bypasses to a Markdown file, with the commands to repeat them, the impact and the fix.
+- `--state` remembers the results and says what is new or gone since the last run. The exit code can be used in scheduled tasks.
+- `--update-certs` downloads public lists of the certificates seen on the servers of AWS, Azure, Google Cloud, Oracle and DigitalOcean. There is a second source for when the first one fails or gets old. A download that is damaged or is not a list never replaces the previous one, and private addresses in it are ignored. Cloud addresses change hands, so a server from the lists gets no web request unless it still shows a certificate for the domain.
+- `-H` adds headers, `--exclude` leaves out names, IPs or ranges, and `--list-only` shows the candidates without connecting to them.
+- `-sb` and `-I` take your own lists of subdomains and IPs. By [@LaviruDilshan](https://github.com/LaviruDilshan).
+- Sites that answer 401 or 404 on their home page can be checked too. Only servers with a certificate for the site count there, because those pages look the same everywhere.
+- When the WAF does not show the page to unwaf, it compares with the last copy in the Wayback Machine.
+- Mail servers, help desks and other third-party services are recognized and skipped.
+- Each candidate shows the name that led to it.
+
+### Fixed
+
+- `example.co.uk` was cut to `co.uk`, so unwaf looked for servers of unrelated companies.
+- The certificate and the `Server` header of a candidate were compared with the ones of the WAF, which lowered the score of the right servers.
+- The name of the site was not sent in the TLS handshake, so a server with several sites could answer with another one.
+- Redirects were followed to the public site. That hid real servers and could make unrelated ones look right.
+- Two empty pages counted as identical.
+- Servers behind Varnish, or hosted on another platform, were discarded as if they were the WAF.
+- The WAF name could change between runs when a site had more than one.
+- IPv6 candidates never worked.
+- One of the built-in CloudFront ranges was too wide and hid about 590,000 ordinary AWS addresses in London and Hong Kong. The ranges of Cloudflare, CloudFront and Fastly now come from the lists they publish.
+- Old certificates, with the name only in the common name, did not count as valid for the domain.
+- An interrupted run said that there was no origin.
+- DNS lookups were sent all at once, and the ones a home router dropped were taken as names that do not exist. They now go a few at a time, are tried again, and are reported if they fail.
+- The port and certificate checks ignored `--proxy`, and an invalid proxy was silently replaced by a direct connection.
+- `--rate-limit` did not count the port and certificate checks.
+
+### Changed
+
+- It needs Go 1.26 or later, and all the dependencies are up to date.
+- The certificates of the APIs and of the downloads are now checked.
+- In the JSON output, `cert_match` is now `cert_valid_for_domain`, `method` is gone, and results have `confidence` and `proof`.
+- Tests run on every pull request.
+
 ## v3.0.0
 
-### New discovery methods
-- **AlienVault OTX** — free passive DNS lookup (optional API key raises rate limits)
-- **RapidDNS** — free subdomain enumeration via HTML scraping
-- **HackerTarget** — free host search API (50 req/day)
-- **Wayback Machine** — extracts unique hostnames from archived URLs via CDX API
-- **Shodan API** — searches by SSL cert CN, hostname, and favicon MMH3 hash (free API key; search requires membership)
-- **DNSDB/Farsight** — historical DNS record lookup via NDJSON API (Community Edition: 500 queries/month free)
+### New
 
-### New verification techniques
-- **SSL certificate fingerprint matching** — compares serial number (50%), Subject CN (25%), and SAN overlap (25%) on TLS ports
-- **HTTP response header comparison** — compares Server, X-Powered-By, and Set-Cookie name headers
-- **Status code matching** — 5% boost for matching success codes, 20% penalty for success/error mismatch, 10% penalty for matching error codes
-- **Overall scoring system** — 60% HTML similarity + 25% cert match + 15% header match ± status adjustment
-- **CIDR neighbor scanning** (`--scan-neighbors`) — scans /24 neighbors of confirmed bypass IPs
-- **WAF header detection on candidates** — discards candidates whose responses contain WAF-specific headers (cf-ray, x-amz-cf-id, etc.), indicating traffic is still routed through the WAF
-- **Header match suppression for error pages** — header similarity forced to 0% when candidate returns 4xx; generic error pages share headers that don't indicate origin identity
-- **4xx reference response warning** — warns when the reference HTML fetch returns 4xx and suggests `--source / -s`
-
-### Anti-bot evasion
-- **uTLS Chrome TLS fingerprint** — replaces Go's default TLS stack with uTLS `HelloChrome_Auto`, impersonating Chrome's JA3/JA4 fingerprint to bypass WAFs like Cloudflare that detect Go's TLS stack
-- **HTTP/2 support** — HTTPS requests use `http2.Transport` (h2-first with h1 fallback); Cloudflare and other WAFs reject HTTP/1.1-only TLS connections as non-browser
-- **Browser-realistic headers** — `Sec-Fetch-*`, `Sec-Ch-Ua-*`, `Upgrade-Insecure-Requests`, and `Cache-Control` headers to mimic real Chrome navigation requests
-
-### New features
-- **MMH3 favicon hash** — computes MurmurHash3 for direct `http.favicon.hash` Shodan queries
-- **JSON output** (`--json`) — structured JSON output for automation and pipeline integration
-- **Batch mode** (`-l domains.txt`) — process multiple domains from a file
-- **File output** (`-o results.txt`) — write results to a file
-- **ASN lookup** — identifies ASN and organization for confirmed bypass IPs via ip-api.com
-- **Progress bars** — visual progress tracking for port scanning and verification phases
-- **Context/cancellation** — clean Ctrl+C handling with graceful shutdown via signal.NotifyContext
-- **Configurable timeout** (`--timeout N`) — adjustable HTTP timeout (default 10s)
-- **Rate limiting** (`--rate-limit N`) — control requests per second to avoid bans
-- **Retry logic** — automatic retry with exponential backoff on HTTP 429/5xx responses
-- **Proxy support** (`--proxy URL`) — HTTP and SOCKS5 proxy support
-- **`--version` flag** — prints `unwaf v3.0.0` and exits
-
-### WAF detection improvements
-- **Dynamic Cloudflare CIDRs** — fetches live IP ranges from cloudflare.com/ips-v4 and ips-v6 at runtime
-- **IPv6 WAF CIDRs** — added Cloudflare, Akamai, Fastly, and AWS CloudFront IPv6 ranges
-- **New WAF signatures** — FortiWeb, Radware, Azure Front Door, Google Cloud Armor, Vercel, Netlify
-
-### Code quality
-- **Multi-file architecture** — split monolithic main.go into 13 files (types, config, display, network, waf, http, favicon, discovery, discovery_new, verify, scan, output, progress, main)
-- **Dynamic step counter** — discovery steps automatically adjust based on configured API keys
-- **Context threading** — `ctx context.Context` threaded through all HTTP/discovery functions
-- **New dependencies** — golang.org/x/time/rate, github.com/spaolacci/murmur3, github.com/schollz/progressbar/v3, github.com/refraction-networking/utls
-
----
+- Sources: AlienVault OTX, RapidDNS, HackerTarget, Wayback Machine, Shodan and DNSDB.
+- Candidates are scored by page (60%), certificate (25%) and headers (15%).
+- `--scan-neighbors` checks the /24 around each confirmed IP.
+- Candidates that answer with headers of the WAF are discarded.
+- Requests look like Chrome: TLS fingerprint, HTTP/2 and headers.
+- `--json`, `-l` for a list of domains and `-o` to write to a file.
+- `--timeout`, `--rate-limit` and `--proxy`.
+- Favicon hash in the format Shodan uses (MMH3).
+- ASN and organization of each confirmed IP.
+- Requests are tried again after a 429 or 5xx.
+- Cloudflare ranges are downloaded on each run, and IPv6 ranges were added.
+- FortiWeb, Radware, Azure Front Door, Google Cloud Armor, Vercel and Netlify are recognized.
 
 ## v2.0.0
 
-### New discovery methods
-- **MX records** — resolves self-hosted mail servers, skips third-party providers (Google, Microsoft, etc.)
-- **Subdomain probing** — resolves 30+ common subdomains that often bypass WAF (mail, dev, staging, cpanel, origin, api, admin, vpn, etc.)
-- **Certificate Transparency** — queries crt.sh for all subdomains in CT logs, resolves them, filters out WAF IPs
-- **Censys SSL certificate search** — finds hosts presenting SSL certs matching the domain (API key required)
+### New
 
-### New verification techniques
-- **Host-header injection** — sends requests to candidate IPs with `Host: target.com`, catching virtual hosts that only respond to the correct hostname
-- **WAF confirmation** — resolves the domain's A records at startup and checks if they belong to known WAF/CDN ranges; warns clearly if the target isn't behind a WAF
-- **Current IP exclusion** — filters out IPs that match the domain's current DNS resolution (same IP ≠ bypass)
-- **WAF/CDN IP filtering** — discards IPs in known Cloudflare, Akamai, CloudFront, Fastly, Sucuri, Imperva ranges
+- Sources: MX records, common subdomains, crt.sh and Censys.
+- Candidates are asked for the site by name, so servers with several sites answer with the right one.
+- unwaf checks first that the domain is behind a WAF, and says which one.
+- WAF and CDN addresses, and the current IPs of the domain, are left out.
+- It checks 8 web ports.
+- MD5 and SHA256 of the favicon, to search in Shodan or Censys.
+- `-q` prints only the IPs, `-t` sets the threshold, `-w` the workers and `-v` shows every lookup.
+- It accepts full URLs as well as domains.
 
-### New features
-- **WAF fingerprinting** — identifies 12 WAF vendors via HTTP response headers
-- **Favicon hashing** — generates MD5/SHA256 of favicon.ico for manual Shodan/Censys searches
-- **Extended port scanning** — checks 8 ports: 80, 443, 8080, 8443, 8000, 8008, 8888, 9443
-- **Quiet mode** (`-q`) — outputs only bypass IPs, one per line, for piping into nuclei/httpx/etc.
-- **Smart domain input** — strips scheme, path, port from input (`https://example.com/path` → `example.com`)
-- **Configurable threshold** (`-t`) — adjust similarity percentage for stricter or looser matching
-- **Configurable concurrency** (`-w`) — control number of parallel workers
-- **Verbose mode** (`-v`) — shows every subdomain/IP resolution for debugging
+### Changed
 
-### Improvements
-- Updated Go version: 1.22.5 → 1.23
-- Updated dependencies: fatih/color 1.17→1.18, golang.org/x/net 0.27→0.34, golang.org/x/sys 0.22→0.29, golang.org/x/text 0.16→0.21
-- Improved HTTP client: connection pooling, redirect limits, updated User-Agent
-- Color-coded output with section headers
-- Ready-to-use `curl` verification commands in results
-- Config file permissions tightened to 0600
-- Config file now supports comments and blank lines
+- Results include a `curl` command to check them.
+- The config file accepts comments, and only its owner can read it.

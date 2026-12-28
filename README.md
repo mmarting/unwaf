@@ -1,75 +1,27 @@
-
-# Unwaf
+# unwaf
 
 [![Go Version](https://img.shields.io/github/go-mod/go-version/mmarting/unwaf)](https://go.dev/)
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE.md)
 
-Unwaf is a Go tool designed to help identify WAF bypasses using **passive techniques**. It automates the process of discovering the real origin IP behind a WAF/CDN by combining multiple discovery methods and verifying candidates through HTML similarity comparison, SSL certificate fingerprinting, and HTTP header analysis.
+unwaf finds the server behind a WAF or CDN and proves whether it can be reached without it.
 
-Unwaf is automating the steps I explained on this LinkedIn Post: [Passive WAF bypassing](https://www.linkedin.com/posts/martinmarting_bugbounty-bugbountytips-pentesting-activity-7217385665729093632-oZEP)
+It collects candidate IPs from public sources, asks each one for the site by its real name and compares the answer with the public page. With `--prove`, it also sends the same harmless request both ways:
 
-**Current version: 3.0.0** — See [CHANGELOG.md](CHANGELOG.md) for version history.
+```
+  ✓ WAF BYPASS PROVEN
+  Origin:       192.0.2.10 port 443
+  Request:      GET /?unwaf_test=%3Cscript%3Ealert%281%29%3C%2Fscript%3E
+    via WAF:    HTTP 403
+    to origin:  HTTP 200
+```
 
-## Table of Contents
+Finding the candidates is passive. Checking them is not: unwaf connects to those servers. Use it only where you have permission.
 
-- [How It Works](#how-it-works)
-- [Discovery Methods](#discovery-methods)
-- [Verification Methods](#verification-methods)
-- [Installation](#installation)
-- [Usage](#usage)
-- [Options](#options)
-- [Examples](#examples)
-- [Configuration](#configuration)
-- [Author](#author)
-- [License](#license)
+It started as the steps of [this LinkedIn post](https://www.linkedin.com/posts/martinmarting_bugbounty-bugbountytips-pentesting-activity-7217385665729093632-oZEP). Changes between versions are in the [changelog](CHANGELOG.md).
 
-## How It Works
+## Install
 
-1. **Dynamic WAF CIDRs** — Fetches live Cloudflare IP ranges and combines with hardcoded WAF/CDN ranges (including IPv6).
-2. **WAF Confirmation** — Resolves the domain's current A records, checks if they fall in known WAF/CDN ranges, and fingerprints via HTTP headers.
-3. **Favicon Hashing** — Fetches favicon.ico and generates MD5, SHA256, and MMH3 (Shodan) hashes.
-4. **IP Discovery** — Runs all enabled methods (up to 15 sources) to collect candidate origin IPs.
-5. **Filtering** — Discards IPs belonging to known WAF/CDN ranges and IPs that match the domain's current DNS resolution.
-6. **Port Scanning** — Checks candidates on 8 common web ports concurrently with progress bar.
-7. **Origin Verification** — For each web server:
-   - Fetches HTML (direct IP + Host-header injection) and compares with reference
-   - Compares SSL certificate fingerprints on TLS ports
-   - Compares HTTP response headers
-   - Calculates overall score (60% HTML + 25% cert + 15% headers ± status)
-8. **Neighbor Scanning** (optional) — Expands confirmed bypass IPs to /24 subnets and scans neighbors.
-9. **ASN Lookup** — Identifies ASN and organization for confirmed bypass IPs.
-10. **Results** — Reports matches above the threshold with scores, ASN info, and `curl` verification commands.
-
-## Discovery Methods
-
-| Method | Type | Description |
-|---|---|---|
-| SPF records | Free | Extracts IPs from `ip4:`/`ip6:` SPF mechanisms |
-| MX records | Free | Resolves mail server hostnames (skips Google/Microsoft/etc.) |
-| Subdomain probing | Free | Resolves 30+ common subdomains (mail, dev, staging, cpanel, origin, etc.) |
-| Certificate Transparency | Free | Queries crt.sh for all subdomains, resolves to non-WAF IPs |
-| AlienVault OTX | Free | Passive DNS records (optional API key raises rate limits) |
-| RapidDNS | Free | Subdomain enumeration via HTML scraping |
-| HackerTarget | Free | Host search API (50 req/day) |
-| Wayback Machine | Free | Extracts hostnames from archived URLs via CDX API |
-| WAF detection | Free | Fingerprints the WAF vendor via HTTP headers |
-| Favicon hashing | Free | Generates MD5, SHA256, and MMH3 hashes for Shodan/Censys search |
-| Shodan host search | API (free tier) | Searches by SSL cert CN, hostname, and favicon hash (search requires membership) |
-| SecurityTrails history | API (free tier) | Historical DNS A records (50 req/month free) |
-| ViewDNS history | API (free tier) | Historical DNS A records (250 free requests) |
-| Censys SSL search | API (paid) | Finds hosts presenting SSL certs matching the domain |
-| DNSDB/Farsight | API (free tier) | Historical DNS records via NDJSON API (Community Edition: 500 queries/month) |
-
-## Verification Methods
-
-| Method | Weight | Description |
-|---|---|---|
-| HTML similarity | 60% | Diff-based text comparison with reference page |
-| SSL certificate | 25% | Serial number (50%), CN match (25%), SAN overlap (25%) |
-| HTTP headers | 15% | Server, X-Powered-By, and Set-Cookie name comparison |
-| Status code | ±5-20% | Bonus for match, penalty for success/error mismatch |
-
-## Installation
+With Go 1.26 or later:
 
 ```sh
 go install github.com/mmarting/unwaf@latest
@@ -77,158 +29,158 @@ go install github.com/mmarting/unwaf@latest
 
 ## Usage
 
+Check one domain. No API keys needed:
+
 ```sh
-unwaf -h
+unwaf -d example.com --prove
 ```
 
-## Options
-
-| Flag | Long Flag | Description | Default |
-|------|-----------|-------------|---------|
-| `-d` | `--domain` | The domain to check | **(required unless `-l`)** |
-| `-s` | `--source` | Source HTML file to compare | — |
-| `-c` | `--config` | Config file path | `$HOME/.unwaf.conf` |
-| `-t` | `--threshold` | Similarity threshold percentage | `60` |
-| `-w` | `--workers` | Number of concurrent workers | `50` |
-| `-v` | `--verbose` | Enable verbose output | `false` |
-| `-q` | `--quiet` | Silent mode: only output bypass IPs | `false` |
-| | `--timeout` | HTTP timeout in seconds | `10` |
-| | `--rate-limit` | Max HTTP requests per second, 0=unlimited | `0` |
-| | `--proxy` | Proxy URL (`http://` or `socks5://`) | — |
-| | `--scan-neighbors` | Scan /24 neighbors of confirmed bypass IPs | `false` |
-| | `--json` | Output results as JSON | `false` |
-| `-l` | `--list` | File containing domains to check, one per line | — |
-| `-sb` | `--subdomains` | File containing custom subdomains to probe | — |
-| `-o` | `--output` | Write results to file | — |
-| | `--version` | Print version and exit | — |
-| `-h` | `--help` | Display help information | — |
-
-## Examples
-
-Check a domain (free methods only, no API keys needed):
+Start from the main domain and find the exposed subdomains. The certificate lists are downloaded once, about 400 MB:
 
 ```sh
-unwaf -d example.com
+unwaf --update-certs
+unwaf -d example.com --sweep --prove
 ```
 
-Both bare domains and full URLs work:
+Stay inside the rules of a bug bounty program. The first command shows the candidates without connecting to them:
 
 ```sh
-unwaf -d https://example.com/path
+unwaf -d example.com --list-only --exclude "status.example.com,*staging*.example.com"
+unwaf -d example.com --prove --rate-limit 5 -H "X-Bug-Bounty: user" --exclude "status.example.com,*staging*.example.com"
 ```
 
-Check with a manually saved HTML file (useful when WAF blocks the tool):
+If the WAF does not show the page to unwaf, save it from your browser and use it as the reference:
 
 ```sh
-unwaf -d example.com -s original.html
+unwaf -d example.com -s page.html
 ```
 
-Lower the similarity threshold to catch partial matches:
+Use it with other tools:
 
 ```sh
-unwaf -d example.com -t 40
-```
-
-Increase concurrency for faster scanning:
-
-```sh
-unwaf -d example.com -w 100
-```
-
-Verbose mode to see every resolved subdomain/IP:
-
-```sh
-unwaf -d example.com -v
-```
-
-Silent mode for automation — outputs only IPs, one per line:
-
-```sh
-unwaf -q -d example.com
-```
-
-JSON output for automation:
-
-```sh
-unwaf -d example.com --json
-```
-
-Batch mode with domain list:
-
-```sh
+unwaf -q -d example.com | httpx -silent
+unwaf -d example.com --json | jq '.bypasses[].ip'
 unwaf -l domains.txt --json -o results.json
 ```
 
-Use a proxy (Tor, Burp, etc.):
+## How it works
+
+1. Resolves the domain and checks that it is behind a WAF or CDN.
+2. Fetches the public page. If the WAF does not allow it, uses the last copy in the Wayback Machine.
+3. Collects candidate IPs from the sources below.
+4. Drops the addresses of WAFs and CDNs, the ones the domain already uses, third-party services such as mail or help desks, and whatever you `--exclude`.
+5. Looks for a web server on 8 common ports.
+6. Asks each server for the site, with its name in the TLS handshake and in the `Host` header, and scores the answer: page (60%), certificate (25%) and headers set by the application (15%). What cannot be measured does not count against the server.
+7. With `--prove`, sends the servers a request that the WAF has just blocked.
+
+Each result is `proven`, or has `high`, `medium` or `low` confidence.
+
+### Sweep
+
+`--sweep` collects the subdomains of a domain, keeps the ones that go through a WAF and looks for them in the certificates seen on the servers of the big clouds. If another server has a certificate for one of them, it is checked like any other candidate.
+
+About half of those servers only show a wildcard certificate (`*.example.com`), which does not say what they host. unwaf asks them for the names they could have and keeps the ones that answer with the page of the site. `--sweep-limit` sets how many combinations it tries.
+
+A server that gives the same error page to any name does not count, even if its certificate is right.
+
+### Report
+
+`--report report.md` writes the proven bypasses to a file, with the `curl` commands to repeat them, the impact and the fix. Read it before you send it: unwaf does not know the rules of the program or what the site is worth.
+
+### Monitoring
+
+`--state` keeps the results between runs and compares them. It also goes back to the servers it already knew, so it tells you when one is closed.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Nothing new |
+| `3` | A new server, or one that is now proven |
+| `1` | Something could not be checked |
+
+For example, every Monday at 7:00, with an email only when there is something new:
 
 ```sh
-unwaf -d example.com --proxy socks5://127.0.0.1:9050
+0 7 * * 1  unwaf -d example.com --sweep --prove --state $HOME/example.json -q > $HOME/new.txt; [ $? -eq 3 ] && mail -s "New way around the WAF" you@example.com < $HOME/new.txt
 ```
 
-Scan /24 neighbors of bypass IPs:
+With `-q` it prints only the new addresses. With `--json` they have `"new": true`.
 
-```sh
-unwaf -d example.com --scan-neighbors
+## Sources
+
+| Source | Needs |
+|---|---|
+| SPF and MX records | |
+| Common subdomains, or your own list with `-sb` | |
+| [crt.sh](https://crt.sh/), [RapidDNS](https://rapiddns.io/), [HackerTarget](https://hackertarget.com/), Wayback Machine | |
+| Certificates seen in AWS, Azure, Google Cloud, Oracle and DigitalOcean, with [public lists](#certificate-lists) | `--update-certs` once |
+| AlienVault OTX | Works without a key, with lower limits |
+| SecurityTrails, ViewDNS, DNSDB | API key, with a free plan |
+| Shodan | API key with a membership |
+| Censys | API key of a paid plan |
+| Your own list of IPs with `-I` | |
+
+unwaf also shows the hashes of the favicon, to search for it in Shodan or Censys by hand.
+
+The API keys go in `$HOME/.unwaf.conf`. unwaf creates it on the first run, with a comment next to each key that says where to get it.
+
+### Certificate lists
+
+`--update-certs` downloads the lists of [kaeferjaeger.gay](https://kaeferjaeger.gay/). If they fail, or are more than 30 days old, it adds the ones of [trickest/cloud](https://github.com/trickest/cloud), which cover AWS and Google Cloud.
+
+You can add your own. Leave a `.txt.gz` file in the folder that `--update-certs` shows, with one server per line:
+
+```
+192.0.2.10:443 -- [example.com www.example.com]
 ```
 
-Rate-limit requests to 2/sec with a 5s timeout:
+The lists are text, and nothing in them is run. unwaf keeps the previous one if a download is damaged or is not a list, ignores private addresses, and sends no web request to a server unless it still shows a certificate for your domain. Nobody signs these lists, though, so look at the results before you act on them.
 
-```sh
-unwaf -d example.com --rate-limit 2 --timeout 5
-```
+## Options
 
-### Piping into other tools
+| Flag | What it does | Default |
+|---|---|---|
+| `-d`, `--domain` | Domain to check | |
+| `-l`, `--list` | File with domains, one per line | |
+| `--sweep` | Find the exposed subdomains of the domain and check them all | |
+| `--sweep-limit` | Combinations of name and wildcard server to try. `0` skips those servers | `1000` |
+| `--prove` | Send the same test request through the WAF and to the server | |
+| `--report` | Write the proven bypasses to a Markdown file. Implies `--prove` | |
+| `--state` | Remember the results in a file and say what is new | |
+| `--update-certs` | Download the certificate lists | |
+| `-H`, `--header` | Extra header for every request to the site and the candidates. Can be repeated | |
+| `--exclude` | Names, IPs or ranges to leave alone, separated by commas | |
+| `--rate-limit` | Requests and connections per second. `0` is unlimited | `0` |
+| `--list-only` | List the candidates without connecting to them | |
+| `--include-third-party` | Also check servers of known third-party services | |
+| `-sb`, `--subdomains` | File with your own subdomains | |
+| `-I`, `--ip-list` | File with your own IPs | |
+| `-s`, `--source` | HTML file to use as the reference page | |
+| `-t`, `--threshold` | Minimum score, in percent | `60` |
+| `--scan-neighbors` | Check the /24 around each confirmed IP | |
+| `--proxy` | Proxy for all connections (`http://` or `socks5://`). DNS lookups are made locally | |
+| `--timeout` | HTTP timeout, in seconds | `10` |
+| `-w`, `--workers` | Checks at the same time | `50` |
+| `--json` | Results as JSON | |
+| `-o`, `--output` | Write the results to a file | |
+| `-q`, `--quiet` | Print only the IPs | |
+| `-v`, `--verbose` | Show every lookup | |
+| `-c`, `--config` | Config file | `$HOME/.unwaf.conf` |
+| `--version` | Print the version | |
+| `-h`, `--help` | Print the help | |
 
-```sh
-# Feed into nuclei
-unwaf -q -d target.com | nuclei -l - -t waf-bypass.yaml
+## Closing the bypass
 
-# Feed into httpx
-unwaf -q -d target.com | httpx -silent
-
-# Batch recon
-cat domains.txt | while read d; do unwaf -q -d "$d" | sed "s/^/$d,/"; done > results.csv
-
-# JSON + jq
-unwaf -d target.com --json | jq '.bypasses[].ip'
-```
-
-## Configuration
-
-On first run, Unwaf creates `$HOME/.unwaf.conf` with this template:
-
-```ini
-# Unwaf config file — API keys for optional discovery methods
-# Free methods (SPF, MX, crt.sh, subdomains, OTX, RapidDNS, HackerTarget, Wayback) work without any keys.
-
-# ViewDNS.info — DNS history (250 free requests, no credit card required)
-viewdns=""
-
-# SecurityTrails — DNS history (https://securitytrails.com/corp/api)
-securitytrails=""
-
-# Censys — SSL certificate search (requires a PAID license)
-censys_token=""
-censys_org_id=""
-
-# AlienVault OTX — passive DNS (optional, raises rate limits)
-otx_api_key=""
-
-# Shodan — host search by SSL cert, hostname, favicon hash
-shodan_api_key=""
-
-# DNSDB/Farsight — historical DNS records (Community Edition: 500 queries/month free)
-dnsdb_api_key=""
-```
+- Let only the WAF connect to the server, or use a tunnel so that it has no public address.
+- With Cloudflare, filtering by address is not enough. All its customers share the same addresses, and a Worker in any account can reach your server from them, as [cdn-proxy](https://github.com/RyanJarv/cdn-proxy), [Certitude](https://certitude.consulting/en/blog/using-cloudflare-to-bypass-cloudflare) and [Profero](https://profero.io/blog/cloudflare-workers-waf-bypass/) have shown. Add [Authenticated Origin Pulls](https://developers.cloudflare.com/ssl/origin-configuration/authenticated-origin-pull/) with your own certificate.
+- Change the address of the server afterwards. The old one is already in public lists.
 
 ## Author
 
 **Martín Martín**
 
-- [Website](https://mmartin.me/)
-- [LinkedIn](https://www.linkedin.com/in/martinmarting/)
-- [GitHub](https://github.com/mmarting)
+- Web: [mmartin.me](https://mmartin.me/)
+- LinkedIn: [martinmarting](https://www.linkedin.com/in/martinmarting/)
 
 ## License
 
-Distributed under the [GPL v3 License](LICENSE.md).
+[GPL v3](LICENSE.md)

@@ -76,7 +76,7 @@ func extractIPsFromMX(domain string) ([]string, error) {
 			continue
 		}
 
-		addrs, err := net.LookupHost(host)
+		addrs, err := lookupHost(host)
 		if err != nil {
 			continue
 		}
@@ -90,85 +90,62 @@ func extractIPsFromMX(domain string) ([]string, error) {
 // ---------------------------------------------------------------------------
 
 func extractIPsFromSubdomains(ctx context.Context, domain string, customFile string, verbose bool) []string {
-	var ips []string
-	var mu sync.Mutex
-	var wg sync.WaitGroup
+	return resolveNames(ctx, commonNames(domain, customFile), "Subdomain", verbose)
+}
 
+// commonNames returns the usual names of origins, plus the ones in customFile.
+func commonNames(domain, customFile string) []string {
 	subs := append([]string{}, originSubdomains...)
 	if customFile != "" {
-		f, err := os.Open(customFile)
+		b, err := os.ReadFile(customFile)
 		if err != nil {
 			logWarn("Error opening custom subdomains file: %v", err)
-		} else {
-			defer f.Close()
-			scanner := bufio.NewScanner(f)
-			count := 0
-			for scanner.Scan() {
-				line := strings.TrimSpace(scanner.Text())
-				if line != "" && !strings.HasPrefix(line, "#") {
-					subs = append(subs, line)
-					count++
-				}
-			}
-			if err := scanner.Err(); err != nil {
-				logWarn("Error reading custom subdomains file: %v", err)
-			}
-			if count > 0 {
-				logInfo("Loaded %d custom subdomains from %s.", count, customFile)
+		}
+		count := 0
+		for _, line := range strings.Split(string(b), "\n") {
+			if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+				subs = append(subs, line)
+				count++
 			}
 		}
+		if count > 0 {
+			logInfo("Loaded %d custom subdomains from %s.", count, customFile)
+		}
 	}
-
-	// Deduplicate
-	subMap := make(map[string]bool)
-	var finalSubs []string
+	names := make([]string, 0, len(subs))
 	for _, s := range subs {
-		if !subMap[s] {
-			subMap[s] = true
-			finalSubs = append(finalSubs, s)
+		if _, rest, ok := strings.Cut(s, "://"); ok {
+			s = rest
 		}
+		if i := strings.IndexAny(s, "/:"); i != -1 {
+			s = s[:i]
+		}
+		if s != domain && !strings.HasSuffix(s, "."+domain) {
+			s += "." + domain
+		}
+		names = append(names, s)
 	}
+	return unique(names)
+}
 
-	for _, sub := range finalSubs {
-		wg.Add(1)
-		go func(subdomain string) {
-			defer wg.Done()
-			if ctx.Err() != nil {
-				return
+// resolveNames returns the addresses of the names that are not behind a WAF.
+func resolveNames(ctx context.Context, names []string, label string, verbose bool) []string {
+	var ips []string
+	var mu sync.Mutex
+	parallel(ctx, len(names), dnsWorkers, func(i int) {
+		addrs, err := lookupHost(names[i])
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, a := range addrs {
+			if !isWAFIP(a) && !isPrivateIP(a) {
+				ips = append(ips, a)
+				logVerbose(verbose, "%s %s → %s", label, names[i], a)
 			}
-
-			fqdn := subdomain
-			// If it looks like a URL, extract host
-			if strings.Contains(fqdn, "://") {
-				if parts := strings.Split(fqdn, "://"); len(parts) > 1 {
-					fqdn = parts[1]
-				}
-			}
-			// Remove path/port if present
-			if idx := strings.IndexAny(fqdn, "/:"); idx != -1 {
-				fqdn = fqdn[:idx]
-			}
-
-			// If it doesn't contain the main domain, append it
-			if !strings.HasSuffix(fqdn, "."+domain) && fqdn != domain {
-				fqdn = fqdn + "." + domain
-			}
-
-			addrs, err := net.LookupHost(fqdn)
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			for _, addr := range addrs {
-				if !isWAFIP(addr) && !isPrivateIP(addr) {
-					ips = append(ips, addr)
-					logVerbose(verbose, "Subdomain %s → %s", fqdn, addr)
-				}
-			}
-			mu.Unlock()
-		}(sub)
-	}
-	wg.Wait()
+		}
+	})
 	return ips
 }
 
@@ -176,7 +153,7 @@ func extractIPsFromSubdomains(ctx context.Context, domain string, customFile str
 // Discovery: Certificate Transparency (crt.sh)
 // ---------------------------------------------------------------------------
 
-func extractIPsFromCrtSh(ctx context.Context, domain string, verbose bool) ([]string, error) {
+func namesFromCrtSh(ctx context.Context, domain string) ([]string, error) {
 	urlStr := fmt.Sprintf("https://crt.sh/?q=%%25.%s&output=json", domain)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
@@ -184,7 +161,7 @@ func extractIPsFromCrtSh(ctx context.Context, domain string, verbose bool) ([]st
 		return nil, fmt.Errorf("crt.sh request failed: %w", err)
 	}
 
-	resp, err := doWithRetry(ctx, appHTTPClient, req, 1)
+	resp, err := doWithRetry(ctx, serviceClient, req, 1)
 	if err != nil {
 		return nil, fmt.Errorf("crt.sh request failed: %w", err)
 	}
@@ -210,48 +187,30 @@ func extractIPsFromCrtSh(ctx context.Context, domain string, verbose bool) ([]st
 			}
 		}
 	}
+	return mapKeys(subdomainSet), nil
+}
 
-	logInfo("Found %d unique subdomains in CT logs.", len(subdomainSet))
-
-	var ips []string
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 20)
-
-	for subdomain := range subdomainSet {
-		wg.Add(1)
-		go func(sub string) {
-			defer wg.Done()
-			if ctx.Err() != nil {
-				return
-			}
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			addrs, err := net.LookupHost(sub)
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			for _, addr := range addrs {
-				if !isWAFIP(addr) && !isPrivateIP(addr) {
-					ips = append(ips, addr)
-					logVerbose(verbose, "CT subdomain %s → %s", sub, addr)
-				}
-			}
-			mu.Unlock()
-		}(subdomain)
+func extractIPsFromCrtSh(ctx context.Context, domain string, verbose bool) ([]string, error) {
+	names, err := namesFromCrtSh(ctx, domain)
+	if err != nil {
+		return nil, err
 	}
-	wg.Wait()
-	return ips, nil
+	logInfo("Found %d unique subdomains in CT logs.", len(names))
+	return resolveNames(ctx, names, "CT subdomain", verbose), nil
 }
 
 // ---------------------------------------------------------------------------
 // Discovery: AlienVault OTX (free, optional API key)
 // ---------------------------------------------------------------------------
 
-func fetchIPsFromOTX(ctx context.Context, domain, apiKey string) ([]string, error) {
-	var ips []string
+// otxRecord is an address that a name had at some point.
+type otxRecord struct {
+	Address    string `json:"address"`
+	RecordType string `json:"record_type"`
+	Hostname   string `json:"hostname"`
+}
+
+func recordsFromOTX(ctx context.Context, domain, apiKey string) ([]otxRecord, error) {
 	urlStr := fmt.Sprintf("https://otx.alienvault.com/api/v1/indicators/domain/%s/passive_dns", domain)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
@@ -262,7 +221,7 @@ func fetchIPsFromOTX(ctx context.Context, domain, apiKey string) ([]string, erro
 		req.Header.Set("X-OTX-API-KEY", apiKey)
 	}
 
-	resp, err := doWithRetry(ctx, appHTTPClient, req, 1)
+	resp, err := doWithRetry(ctx, serviceClient, req, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -273,17 +232,26 @@ func fetchIPsFromOTX(ctx context.Context, domain, apiKey string) ([]string, erro
 	}
 
 	var result struct {
-		PassiveDNS []struct {
-			Address    string `json:"address"`
-			RecordType string `json:"record_type"`
-		} `json:"passive_dns"`
+		PassiveDNS []otxRecord `json:"passive_dns"`
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, fmt.Errorf("failed to parse OTX response: %v", err)
 	}
+	return result.PassiveDNS, nil
+}
 
-	for _, record := range result.PassiveDNS {
+func fetchIPsFromOTX(ctx context.Context, domain, apiKey string) ([]string, error) {
+	records, err := recordsFromOTX(ctx, domain, apiKey)
+	if err != nil {
+		return nil, err
+	}
+	var ips []string
+	for _, record := range records {
+		if exclusions.host(record.Hostname) {
+			exclusions.addIP(record.Address)
+			continue
+		}
 		if record.RecordType == "A" || record.RecordType == "AAAA" {
 			if net.ParseIP(record.Address) != nil {
 				ips = append(ips, record.Address)
@@ -297,7 +265,7 @@ func fetchIPsFromOTX(ctx context.Context, domain, apiKey string) ([]string, erro
 // Discovery: RapidDNS (free, no key)
 // ---------------------------------------------------------------------------
 
-func fetchIPsFromRapidDNS(ctx context.Context, domain string, verbose bool) ([]string, error) {
+func namesFromRapidDNS(ctx context.Context, domain string) ([]string, error) {
 	urlStr := fmt.Sprintf("https://rapiddns.io/subdomain/%s?full=1", domain)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
@@ -306,7 +274,7 @@ func fetchIPsFromRapidDNS(ctx context.Context, domain string, verbose bool) ([]s
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0")
 
-	resp, err := doWithRetry(ctx, appHTTPClient, req, 1)
+	resp, err := doWithRetry(ctx, serviceClient, req, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -341,48 +309,24 @@ func fetchIPsFromRapidDNS(ctx context.Context, domain string, verbose bool) ([]s
 			}
 		}
 	}
+	return mapKeys(subdomains), nil
+}
 
-	logInfo("Found %d subdomains from RapidDNS.", len(subdomains))
-
-	// Resolve to IPs
-	var ips []string
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 20)
-
-	for sub := range subdomains {
-		wg.Add(1)
-		go func(s string) {
-			defer wg.Done()
-			if ctx.Err() != nil {
-				return
-			}
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			addrs, err := net.LookupHost(s)
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			for _, addr := range addrs {
-				if !isWAFIP(addr) && !isPrivateIP(addr) {
-					ips = append(ips, addr)
-					logVerbose(verbose, "RapidDNS %s → %s", s, addr)
-				}
-			}
-			mu.Unlock()
-		}(sub)
+func fetchIPsFromRapidDNS(ctx context.Context, domain string, verbose bool) ([]string, error) {
+	names, err := namesFromRapidDNS(ctx, domain)
+	if err != nil {
+		return nil, err
 	}
-	wg.Wait()
-	return ips, nil
+	logInfo("Found %d subdomains from RapidDNS.", len(names))
+	return resolveNames(ctx, names, "RapidDNS", verbose), nil
 }
 
 // ---------------------------------------------------------------------------
 // Discovery: HackerTarget (free, 50 req/day)
 // ---------------------------------------------------------------------------
 
-func fetchIPsFromHackerTarget(ctx context.Context, domain string) ([]string, error) {
-	var ips []string
+// hostsFromHackerTarget returns pairs of name and address.
+func hostsFromHackerTarget(ctx context.Context, domain string) ([][2]string, error) {
 	urlStr := fmt.Sprintf("https://api.hackertarget.com/hostsearch/?q=%s", domain)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
@@ -390,7 +334,7 @@ func fetchIPsFromHackerTarget(ctx context.Context, domain string) ([]string, err
 		return nil, err
 	}
 
-	resp, err := doWithRetry(ctx, appHTTPClient, req, 0)
+	resp, err := doWithRetry(ctx, serviceClient, req, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -400,20 +344,31 @@ func fetchIPsFromHackerTarget(ctx context.Context, domain string) ([]string, err
 		return nil, fmt.Errorf("HackerTarget returned status %d", resp.StatusCode)
 	}
 
+	var found [][2]string
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "error") || strings.HasPrefix(line, "API") {
-			continue
-		}
-		parts := strings.SplitN(line, ",", 2)
-		if len(parts) == 2 {
-			ip := strings.TrimSpace(parts[1])
-			if net.ParseIP(ip) != nil {
-				ips = append(ips, ip)
-			}
+		name, ip, ok := strings.Cut(strings.TrimSpace(scanner.Text()), ",")
+		if ok && net.ParseIP(ip) != nil {
+			found = append(found, [2]string{name, ip})
 		}
 	}
+	return found, nil
+}
+
+func fetchIPsFromHackerTarget(ctx context.Context, domain string) ([]string, error) {
+	found, err := hostsFromHackerTarget(ctx, domain)
+	if err != nil {
+		return nil, err
+	}
+	var ips []string
+	var mu sync.Mutex
+	parallel(ctx, len(found), dnsWorkers, func(i int) {
+		if checkName(found[i][0], canonicalName(found[i][0]), []string{found[i][1]}) == nil {
+			mu.Lock()
+			defer mu.Unlock()
+			ips = append(ips, found[i][1])
+		}
+	})
 	return ips, nil
 }
 
@@ -421,15 +376,15 @@ func fetchIPsFromHackerTarget(ctx context.Context, domain string) ([]string, err
 // Discovery: Wayback Machine CDX API (free, no key)
 // ---------------------------------------------------------------------------
 
-func fetchIPsFromWayback(ctx context.Context, domain string, verbose bool) ([]string, error) {
-	urlStr := fmt.Sprintf("http://web.archive.org/cdx/search/cdx?url=*.%s&output=json&fl=original&collapse=urlkey&limit=500", url.QueryEscape(domain))
+func namesFromWayback(ctx context.Context, domain string) ([]string, error) {
+	urlStr := fmt.Sprintf("https://web.archive.org/cdx/search/cdx?url=*.%s&output=json&fl=original&collapse=urlkey&limit=500", url.QueryEscape(domain))
 
 	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	resp, err := doWithRetry(ctx, appHTTPClient, req, 1)
+	resp, err := doWithRetry(ctx, serviceClient, req, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -462,40 +417,16 @@ func fetchIPsFromWayback(ctx context.Context, domain string, verbose bool) ([]st
 			hostnames[host] = true
 		}
 	}
+	return mapKeys(hostnames), nil
+}
 
-	logInfo("Found %d unique hostnames from Wayback Machine.", len(hostnames))
-
-	// Resolve to IPs
-	var ips []string
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 20)
-
-	for host := range hostnames {
-		wg.Add(1)
-		go func(h string) {
-			defer wg.Done()
-			if ctx.Err() != nil {
-				return
-			}
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			addrs, err := net.LookupHost(h)
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			for _, addr := range addrs {
-				if !isWAFIP(addr) && !isPrivateIP(addr) {
-					ips = append(ips, addr)
-					logVerbose(verbose, "Wayback %s → %s", h, addr)
-				}
-			}
-			mu.Unlock()
-		}(host)
+func fetchIPsFromWayback(ctx context.Context, domain string, verbose bool) ([]string, error) {
+	names, err := namesFromWayback(ctx, domain)
+	if err != nil {
+		return nil, err
 	}
-	wg.Wait()
-	return ips, nil
+	logInfo("Found %d unique hostnames from Wayback Machine.", len(names))
+	return resolveNames(ctx, names, "Wayback", verbose), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -511,7 +442,7 @@ func fetchIPsFromViewDNS(ctx context.Context, domain, apiKey string) ([]string, 
 		return nil, err
 	}
 
-	resp, err := doWithRetry(ctx, appHTTPClient, req, 1)
+	resp, err := doWithRetry(ctx, serviceClient, req, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -554,7 +485,7 @@ func fetchIPsFromSecurityTrails(ctx context.Context, domain, apiKey string) ([]s
 	}
 	req.Header.Set("APIKEY", apiKey)
 
-	resp, err := doWithRetry(ctx, appHTTPClient, req, 1)
+	resp, err := doWithRetry(ctx, serviceClient, req, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -610,7 +541,7 @@ func fetchIPsFromCensys(ctx context.Context, domain, token, orgID string) ([]str
 		req.Header.Set("X-Organization-ID", orgID)
 	}
 
-	resp, err := doWithRetry(ctx, appHTTPClient, req, 1)
+	resp, err := doWithRetry(ctx, serviceClient, req, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -620,7 +551,7 @@ func fetchIPsFromCensys(ctx context.Context, domain, token, orgID string) ([]str
 		body, _ := io.ReadAll(resp.Body)
 		hint := ""
 		if resp.StatusCode == 403 {
-			hint = " (Censys API requires a paid license with an Organization ID — free accounts cannot use the API)"
+			hint = " (Censys API requires a paid license with an Organization ID: free accounts cannot use the API)"
 		}
 		if resp.StatusCode == 401 {
 			hint = " (check your PAT is valid at https://app.censys.io/account/api)"
@@ -684,7 +615,7 @@ func fetchIPsFromShodan(ctx context.Context, domain, apiKey string, mmh3Hash int
 			continue
 		}
 
-		resp, err := doWithRetry(ctx, appHTTPClient, req, 1)
+		resp, err := doWithRetry(ctx, serviceClient, req, 1)
 		if err != nil {
 			continue
 		}
@@ -725,7 +656,7 @@ func fetchIPsFromDNSDB(ctx context.Context, domain, apiKey string) ([]string, er
 	req.Header.Set("X-API-Key", apiKey)
 	req.Header.Set("Accept", "application/x-ndjson")
 
-	resp, err := doWithRetry(ctx, appHTTPClient, req, 1)
+	resp, err := doWithRetry(ctx, serviceClient, req, 1)
 	if err != nil {
 		return nil, err
 	}

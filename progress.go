@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 
+	"github.com/fatih/color"
 	"github.com/schollz/progressbar/v3"
 )
 
@@ -18,7 +19,8 @@ type realProgressBar struct {
 }
 
 func newProgressBar(total int, description string) ProgressUpdater {
-	if silent {
+	// The bar redraws itself, which fills a log file with copies of it.
+	if silent || color.NoColor {
 		return &noopProgressBar{}
 	}
 	bar := progressbar.NewOptions(total,

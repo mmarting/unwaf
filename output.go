@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// writeJSONOutput marshals JSONOutput and writes to stdout or a file.
-func writeJSONOutput(output *JSONOutput, outputFile string) error {
+// writeJSONOutput writes one result, or a list of them, to stdout or a file.
+func writeJSONOutput(output any, outputFile string) error {
 	data, err := json.MarshalIndent(output, "", "  ")
 	if err != nil {
 		return err
@@ -22,19 +22,29 @@ func writeJSONOutput(output *JSONOutput, outputFile string) error {
 	return nil
 }
 
-// writeTextOutput writes bypass IPs to a file (one per line).
-func writeTextOutput(results []BypassResult, outputFile string) error {
-	f, err := os.Create(outputFile)
+// writeTextOutput writes the IPs to a file, one per line: the bypasses, or the
+// candidates with --list-only.
+func writeTextOutput(out *JSONOutput, outputFile string, add bool) error {
+	mode := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if add {
+		mode = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	}
+	f, err := os.OpenFile(outputFile, mode, 0644)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
-	printed := make(map[string]bool)
-	for _, r := range results {
-		if !printed[r.IP] {
-			fmt.Fprintln(f, r.IP)
-			printed[r.IP] = true
+	var ips []string
+	for _, c := range out.Candidates {
+		ips = append(ips, c.IP)
+	}
+	for _, r := range out.Bypasses {
+		ips = append(ips, r.IP)
+	}
+	for _, ip := range unique(ips) {
+		if _, err := fmt.Fprintln(f, ip); err != nil {
+			return err
 		}
 	}
 	return nil

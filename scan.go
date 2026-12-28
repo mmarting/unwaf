@@ -12,8 +12,12 @@ func isPortOpen(ctx context.Context, ip string, port int, timeout time.Duration)
 	if ctx.Err() != nil {
 		return false
 	}
-	dialer := net.Dialer{Timeout: timeout}
-	conn, err := dialer.DialContext(ctx, "tcp", fmt.Sprintf("%s:%d", ip, port))
+	if waitRateLimit(ctx) != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	conn, err := tcpDial(ctx, "tcp", net.JoinHostPort(ip, fmt.Sprint(port)))
 	if err != nil {
 		return false
 	}
@@ -21,26 +25,31 @@ func isPortOpen(ctx context.Context, ip string, port int, timeout time.Duration)
 	return true
 }
 
-func checkWebServer(ctx context.Context, ip string, portTimeout time.Duration, wg *sync.WaitGroup, mu *sync.Mutex, results *[]webServerResult, bar ProgressUpdater, total int) {
-	defer wg.Done()
-	var openPorts []int
-	for _, port := range webPorts {
-		if ctx.Err() != nil {
-			break
+// findWebServers returns the candidates with any of the usual web ports open.
+func findWebServers(ctx context.Context, cands []Candidate, opts *processOptions, label string) []webServerResult {
+	var found []webServerResult
+	var mu sync.Mutex
+	bar := newProgressBar(len(cands), label)
+	parallel(ctx, len(cands), opts.workers, func(i int) {
+		var open []int
+		ports := webPorts
+		if cands[i].CertPort != 0 {
+			ports = []int{cands[i].CertPort}
 		}
-		if isPortOpen(ctx, ip, port, portTimeout) {
-			openPorts = append(openPorts, port)
+		for _, port := range ports {
+			if isPortOpen(ctx, cands[i].IP, port, opts.portTimeout) {
+				open = append(open, port)
+			}
 		}
-	}
-
-	mu.Lock()
-	if len(openPorts) > 0 {
-		*results = append(*results, webServerResult{IP: ip, Ports: openPorts})
-	}
-	if bar != nil {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(open) > 0 {
+			found = append(found, webServerResult{Candidate: cands[i], Ports: open})
+		}
 		bar.Increment()
-	}
-	mu.Unlock()
+	})
+	bar.Finish()
+	return found
 }
 
 // expandToNeighborhood expands confirmed IPs to their /24 subnets.
@@ -71,7 +80,7 @@ func expandToNeighborhood(ips []string) []string {
 			continue
 		}
 		for _, ip := range expanded {
-			if !existingIPs[ip] && !isWAFIP(ip) && !isPrivateIP(ip) {
+			if !existingIPs[ip] && !isWAFIP(ip) && !isPrivateIP(ip) && !exclusions.ip(ip) {
 				neighbors = append(neighbors, ip)
 			}
 		}
