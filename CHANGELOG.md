@@ -1,5 +1,11 @@
 # Changelog
 
+## v4.0.1
+
+### Fixed
+
+- `-h` and `--help` end with exit code 0. Running unwaf without a domain still ends with 1.
+
 ## v4.0.0
 
 ### New

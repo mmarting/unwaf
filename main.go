@@ -18,7 +18,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-const version = "4.0.0"
+const version = "4.0.1"
 
 func main() {
 	domain := flag.String("domain", "", "The domain to check")
@@ -73,7 +73,11 @@ func main() {
 		os.Exit(0)
 	}
 
-	if *help || (*domain == "" && *listFile == "" && !*updateCerts) {
+	if *help {
+		showUsage()
+		os.Exit(0)
+	}
+	if *domain == "" && *listFile == "" && !*updateCerts {
 		showUsage()
 		os.Exit(1)
 	}
